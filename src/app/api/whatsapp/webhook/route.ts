@@ -970,6 +970,49 @@ async function processMessage(
   })
 }
 
+async function resolveCatalogProductNames(
+  catalogId: string | undefined,
+  retailerIds: string[],
+  accessToken: string
+): Promise> {
+  const names = new Map<string, string>()
+  if (!catalogId || retailerIds.length === 0) return names
+
+  try {
+    const filter = JSON.stringify({
+      retailer_id: { is_any: Array.from(new Set(retailerIds)) },
+    })
+    const url = new URL(`https://graph.facebook.com/v21.0/${catalogId}/products`)
+    url.searchParams.set('fields', 'retailer_id,name')
+    url.searchParams.set('filter', filter)
+
+    const res = await fetch(url.toString(), {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    })
+    if (!res.ok) {
+      console.warn(
+        '[webhook] Meta catalog product lookup failed:',
+        res.status,
+        await res.text()
+      )
+      return names
+    }
+
+    const json = (await res.json()) as {
+      data?: Array<{ retailer_id?: string; name?: string }>
+    }
+    for (const item of json.data ?? []) {
+      if (item.retailer_id && item.name) {
+        names.set(item.retailer_id, item.name)
+      }
+    }
+  } catch (err) {
+    console.warn('[webhook] Meta catalog product lookup error:', err)
+  }
+
+  return names
+}
+
 async function parseMessageContent(
   message: WhatsAppMessage,
   accessToken: string,
@@ -1193,11 +1236,18 @@ async function parseMessageContent(
 
     case 'order': {
       const items = message.order?.product_items ?? []
-      const currency = items[0]?.currency || 'INR'
-      const lines = items.map(
-        (item) =>
-          `• ${item.quantity}x (SKU: ${item.product_retailer_id}) - ${item.currency || currency} ${item.item_price}`
+      const productNames = await resolveCatalogProductNames(
+        message.order?.catalog_id,
+        items.map((item) => item.product_retailer_id),
+        accessToken
       )
+      const currency = items[0]?.currency || 'INR'
+      const lines = items.map((item) => {
+        const label =
+          productNames.get(item.product_retailer_id) ||
+          `SKU: ${item.product_retailer_id}`
+        return `• ${item.quantity}x ${label} - ${item.currency || currency} ${item.item_price}`
+      })
       const total = items.reduce(
         (sum, item) => sum + Number(item.item_price || 0) * Number(item.quantity || 1),
         0
