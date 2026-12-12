@@ -22,6 +22,11 @@ env:
     availability:
       - BUILD
       - RUNTIME
+        - variable: META_APP_ID
+    value: "29627832853507118"
+    availability:
+      - BUILD
+      - RUNTIME
   - variable: SUPABASE_SERVICE_ROLE_KEY
     secret: supabase-service-role-key
   - variable: ENCRYPTION_KEY
