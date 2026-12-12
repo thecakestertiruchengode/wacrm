@@ -974,8 +974,7 @@ async function resolveCatalogProductNames(
   catalogId: string | undefined,
   retailerIds: string[],
   accessToken: string
-): Promise> {
-  const names = new Map<string, string>()
+): Promise<Record<string, string>> {  const names = new Map<string, string>()
   if (!catalogId || retailerIds.length === 0) return names
 
   try {
