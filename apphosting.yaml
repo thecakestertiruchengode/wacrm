@@ -22,7 +22,7 @@ env:
     availability:
       - BUILD
       - RUNTIME
-        - variable: META_APP_ID
+  - variable: META_APP_ID
     value: "29627832853507118"
     availability:
       - BUILD
