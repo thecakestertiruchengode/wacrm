@@ -32,6 +32,12 @@ import {
   isTemplateWebhookField,
 } from '@/lib/whatsapp/template-webhook'
 import { applyMessageStatus } from '@/lib/whatsapp/message-status-sync'
+import {
+  buildOrderPayload,
+  buildOrderSummaryText,
+  lookupProductsForOrder,
+  type OrderPayload,
+} from '@/lib/whatsapp/catalog-lookup'
 
 // The `after()` callback in POST runs within this route's max duration.
 // Inbound processing can fan out to per-media Meta verification calls, so
@@ -672,13 +678,15 @@ async function processMessage(
     mediaUrl,
     mediaType,
     interactiveReplyId,
+    orderPayload,
     errorCode,
     errorTitle,
     errorDetails,
   } = await parseMessageContent(
     message,
     accessToken,
-    mirrorMedia ? { accountId } : null
+    mirrorMedia ? { accountId } : null,
+    accountId
   )
 
   // Resolve swipe-reply context if present. A missing parent is fine —
@@ -760,6 +768,7 @@ async function processMessage(
         error_code: errorCode,
         error_title: errorTitle,
         error_details: errorDetails,
+        order_payload: orderPayload,
       },
       { onConflict: 'conversation_id,message_id', ignoreDuplicates: true }
     )
@@ -780,6 +789,34 @@ async function processMessage(
       message.id
     )
     return
+  }
+
+  // Persist structured catalog orders into the dedicated `orders` table.
+  // Best-effort so an orders insert failure never breaks inbound message handling.
+  if (orderPayload) {
+    const insertedMessageId = (insertedRows[0] as { id?: string } | undefined)?.id ?? null
+    const { error: orderErr } = await supabaseAdmin()
+      .from('orders')
+      .upsert(
+        {
+          account_id: accountId,
+          conversation_id: conversation.id,
+          contact_id: contactRecord.id,
+          message_row_id: insertedMessageId,
+          whatsapp_message_id: message.id,
+          catalog_id: orderPayload.catalog_id,
+          customer_note: orderPayload.customer_note,
+          currency: orderPayload.currency,
+          total_amount: orderPayload.total_amount,
+          items: orderPayload.items,
+          status: 'received',
+          created_at: receivedAt,
+        },
+        { onConflict: 'account_id,whatsapp_message_id', ignoreDuplicates: true }
+      )
+    if (orderErr) {
+      console.error('[webhook] failed to insert order record:', orderErr.message)
+    }
   }
 
   const isFirstInboundMessage = await claimFirstInboundMessage(
@@ -970,55 +1007,13 @@ async function processMessage(
   })
 }
 
-async function resolveCatalogProductNames(
-  catalogId: string | undefined,
-  retailerIds: string[],
-  accessToken: string
-) {
-  const names = new Map<string, string>()
-  if (!catalogId || retailerIds.length === 0) return names
-
-  try {
-    const filter = JSON.stringify({
-      retailer_id: { is_any: Array.from(new Set(retailerIds)) },
-    })
-    const url = new URL(`https://graph.facebook.com/v21.0/${catalogId}/products`)
-    url.searchParams.set('fields', 'retailer_id,name')
-    url.searchParams.set('filter', filter)
-
-    const res = await fetch(url.toString(), {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    })
-    if (!res.ok) {
-      console.warn(
-        '[webhook] Meta catalog product lookup failed:',
-        res.status,
-        await res.text()
-      )
-      return names
-    }
-
-    const json = (await res.json()) as {
-      data?: Array<{ retailer_id?: string; name?: string }>
-    }
-    for (const item of json.data ?? []) {
-      if (item.retailer_id && item.name) {
-        names.set(item.retailer_id, item.name)
-      }
-    }
-  } catch (err) {
-    console.warn('[webhook] Meta catalog product lookup error:', err)
-  }
-
-  return names
-}
-
 async function parseMessageContent(
   message: WhatsAppMessage,
   accessToken: string,
   // Tenancy + opt-out for the media mirror. Null disables mirroring
   // entirely, which is what the account-level toggle does.
-  mirror: { accountId: string } | null
+  mirror: { accountId: string } | null,
+  accountId: string
 ): Promise<{
   contentText: string | null
   mediaUrl: string | null
@@ -1032,11 +1027,16 @@ async function parseMessageContent(
    */
   interactiveReplyId: string | null
   /**
-- Meta's account of a message it could not hand over, from the
-- `errors[0]` on a `type: 'unsupported'` delivery. All three are null
-- for every type we understand. Persisted to `messages.error_code` /
-- `error_title` / `error_details` — the columns migration 042 added for
-- failed outbound statuses, which hold the same shape of data.
+   * Structured WhatsApp catalog order payload (migration 061).
+   * Non-null only for `type: 'order'` deliveries.
+   */
+  orderPayload: OrderPayload | null
+  /**
+   * Meta's account of a message it could not hand over, from the
+   * `errors[0]` on a `type: 'unsupported'` delivery. All three are null
+   * for every type we understand. Persisted to `messages.error_code` /
+   * `error_title` / `error_details` — the columns migration 042 added for
+   * failed outbound statuses, which hold the same shape of data.
    */
   errorCode: number | null
   errorTitle: string | null
@@ -1098,6 +1098,7 @@ async function parseMessageContent(
     mediaUrl: string | null
     mediaType: string | null
     interactiveReplyId: string | null
+    orderPayload: OrderPayload | null
     errorCode: number | null
     errorTitle: string | null
     errorDetails: string | null
@@ -1106,6 +1107,7 @@ async function parseMessageContent(
     mediaUrl: null,
     mediaType: null,
     interactiveReplyId: null,
+    orderPayload: null,
     // Only the `unsupported` fallback below fills these in; every other
     // type leaves them null, exactly as before.
     errorCode: null,
@@ -1190,6 +1192,41 @@ async function parseMessageContent(
       }
       return empty
 
+    case 'order': {
+      const items = message.order?.product_items ?? []
+      if (items.length === 0) {
+        const emptyOrder = buildOrderPayload({
+          catalogId: message.order?.catalog_id ?? null,
+          customerNote: message.order?.text ?? null,
+          items: [],
+          detailsByRetailerId: {},
+        })
+        return {
+          ...empty,
+          contentText: buildOrderSummaryText(emptyOrder),
+          orderPayload: emptyOrder,
+        }
+      }
+      const details = await lookupProductsForOrder({
+        db: supabaseAdmin(),
+        accountId,
+        catalogId: message.order?.catalog_id ?? '',
+        retailerIds: items.map((i) => i.product_retailer_id),
+        accessToken,
+      })
+      const orderPayload = buildOrderPayload({
+        catalogId: message.order?.catalog_id ?? null,
+        customerNote: message.order?.text ?? null,
+        items,
+        detailsByRetailerId: details,
+      })
+      return {
+        ...empty,
+        contentText: buildOrderSummaryText(orderPayload),
+        orderPayload,
+      }
+    }
+
     case 'reaction':
       return { ...empty, contentText: message.reaction?.emoji || null }
 
@@ -1231,36 +1268,6 @@ async function parseMessageContent(
         ...empty,
         contentText: label || payload,
         interactiveReplyId: payload || label,
-      }
-    }
-
-    case 'order': {
-      const items = message.order?.product_items ?? []
-      const productNames = await resolveCatalogProductNames(
-        message.order?.catalog_id,
-        items.map((item) => item.product_retailer_id),
-        accessToken
-      )
-      const currency = items[0]?.currency || 'INR'
-      const lines = items.map((item) => {
-        const label =
-          productNames.get(item.product_retailer_id) ||
-          `SKU: ${item.product_retailer_id}`
-        return `• ${item.quantity}x ${label} - ${item.currency || currency} ${item.item_price}`
-      })
-      const total = items.reduce(
-        (sum, item) => sum + Number(item.item_price || 0) * Number(item.quantity || 1),
-        0
-      )
-      const note = message.order?.text ? `\nNote: ${message.order.text}` : ''
-      const summary =
-        lines.length > 0
-          ? `🛒 New Catalog Order:\n${lines.join('\n')}\nTotal: ${currency} ${total}${note}`
-          : `🛒 New Catalog Order${note}`
-
-      return {
-        ...empty,
-        contentText: summary,
       }
     }
 
