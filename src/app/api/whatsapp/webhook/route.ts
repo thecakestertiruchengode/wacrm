@@ -33,7 +33,12 @@ import {
 } from '@/lib/whatsapp/template-webhook'
 import { applyMessageStatus } from '@/lib/whatsapp/message-status-sync'
 import { sendPushToAccount } from '@/lib/push/send'
-import { lookupProductNames } from '@/lib/whatsapp/catalog-lookup'
+import {
+  buildOrderPayload,
+  buildOrderSummaryText,
+  lookupProductsForOrder,
+  type OrderPayload,
+} from '@/lib/whatsapp/catalog-lookup'
 
 // The `after()` callback in POST runs within this route's max duration.
 // Inbound processing can fan out to per-media Meta verification calls, so
@@ -674,13 +679,15 @@ async function processMessage(
     mediaUrl,
     mediaType,
     interactiveReplyId,
+    orderPayload,
     errorCode,
     errorTitle,
     errorDetails,
   } = await parseMessageContent(
     message,
     accessToken,
-    mirrorMedia ? { accountId } : null
+    mirrorMedia ? { accountId } : null,
+    accountId
   )
 
   // Resolve swipe-reply context if present. A missing parent is fine —
@@ -762,6 +769,7 @@ async function processMessage(
         error_code: errorCode,
         error_title: errorTitle,
         error_details: errorDetails,
+        order_payload: orderPayload,
       },
       { onConflict: 'conversation_id,message_id', ignoreDuplicates: true }
     )
@@ -782,6 +790,34 @@ async function processMessage(
       message.id
     )
     return
+  }
+
+  // Persist structured catalog orders into the dedicated `orders` table.
+  // Best-effort so an orders insert failure never breaks inbound message handling.
+  if (orderPayload) {
+    const insertedMessageId = (insertedRows[0] as { id?: string } | undefined)?.id ?? null
+    const { error: orderErr } = await supabaseAdmin()
+      .from('orders')
+      .upsert(
+        {
+          account_id: accountId,
+          conversation_id: conversation.id,
+          contact_id: contactRecord.id,
+          message_row_id: insertedMessageId,
+          whatsapp_message_id: message.id,
+          catalog_id: orderPayload.catalog_id,
+          customer_note: orderPayload.customer_note,
+          currency: orderPayload.currency,
+          total_amount: orderPayload.total_amount,
+          items: orderPayload.items,
+          status: 'received',
+          created_at: receivedAt,
+        },
+        { onConflict: 'account_id,whatsapp_message_id', ignoreDuplicates: true }
+      )
+    if (orderErr) {
+      console.error('[webhook] failed to insert order record:', orderErr.message)
+    }
   }
 
   const isFirstInboundMessage = await claimFirstInboundMessage(
@@ -982,7 +1018,8 @@ async function parseMessageContent(
   accessToken: string,
   // Tenancy + opt-out for the media mirror. Null disables mirroring
   // entirely, which is what the account-level toggle does.
-  mirror: { accountId: string } | null
+  mirror: { accountId: string } | null,
+  accountId: string
 ): Promise<{
   contentText: string | null
   mediaUrl: string | null
@@ -995,6 +1032,11 @@ async function parseMessageContent(
    * tap with the right affordance. Null for everything else.
    */
   interactiveReplyId: string | null
+  /**
+   * Structured WhatsApp catalog order payload (migration 061).
+   * Non-null only for `type: 'order'` deliveries.
+   */
+  orderPayload: OrderPayload | null
   /**
    * Meta's account of a message it could not hand over, from the
    * `errors[0]` on a `type: 'unsupported'` delivery. All three are null
@@ -1062,6 +1104,7 @@ async function parseMessageContent(
     mediaUrl: string | null
     mediaType: string | null
     interactiveReplyId: string | null
+    orderPayload: OrderPayload | null
     errorCode: number | null
     errorTitle: string | null
     errorDetails: string | null
@@ -1070,6 +1113,7 @@ async function parseMessageContent(
     mediaUrl: null,
     mediaType: null,
     interactiveReplyId: null,
+    orderPayload: null,
     // Only the `unsupported` fallback below fills these in; every other
     // type leaves them null, exactly as before.
     errorCode: null,
@@ -1154,27 +1198,38 @@ async function parseMessageContent(
       }
       return empty
 
-            case 'order': {
+    case 'order': {
       const items = message.order?.product_items ?? []
       if (items.length === 0) {
-        return { ...empty, contentText: '🛒 Order received' }
+        const emptyOrder = buildOrderPayload({
+          catalogId: message.order?.catalog_id ?? null,
+          customerNote: message.order?.text ?? null,
+          items: [],
+          detailsByRetailerId: {},
+        })
+        return {
+          ...empty,
+          contentText: buildOrderSummaryText(emptyOrder),
+          orderPayload: emptyOrder,
+        }
       }
-      const names = await lookupProductNames(
-        message.order?.catalog_id ?? '',
-        items.map((i) => i.product_retailer_id),
-        accessToken
-      )
-      const currency = items[0].currency
-      const fmt = (n: number) => n.toLocaleString('en-IN')
-      const lines = items.map(
-        (i) =>
-          `• ${names[i.product_retailer_id] ?? i.product_retailer_id} × ${i.quantity} — ${i.currency} ${fmt(i.item_price * i.quantity)}`
-      )
-      const total = items.reduce((s, i) => s + i.item_price * i.quantity, 0)
-      const note = message.order?.text ? `\nNote: ${message.order.text}` : ''
+      const details = await lookupProductsForOrder({
+        db: supabaseAdmin(),
+        accountId,
+        catalogId: message.order?.catalog_id ?? '',
+        retailerIds: items.map((i) => i.product_retailer_id),
+        accessToken,
+      })
+      const orderPayload = buildOrderPayload({
+        catalogId: message.order?.catalog_id ?? null,
+        customerNote: message.order?.text ?? null,
+        items,
+        detailsByRetailerId: details,
+      })
       return {
         ...empty,
-        contentText: `🛒 Order received\n${lines.join('\n')}\nTotal: ${currency} ${fmt(total)}${note}`,
+        contentText: buildOrderSummaryText(orderPayload),
+        orderPayload,
       }
     }
       case 'reaction':
