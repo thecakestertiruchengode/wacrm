@@ -106,7 +106,7 @@ export async function POST(request: Request) {
         .maybeSingle();
 
       if (updateErr) {
-        return fail('internal_error', updateErr.message, 500);
+        return fail('internal', updateErr.message, 500);
       }
       if (updated) {
         return ok({ id: updated.id, order_source: updated.order_source, status: updated.status });
@@ -174,7 +174,7 @@ export async function POST(request: Request) {
         .eq('id', existingRow.id);
 
       if (updateErr) {
-        return fail('internal_error', updateErr.message, 500);
+        return fail('internal', updateErr.message, 500);
       }
 
       return ok({
@@ -216,7 +216,7 @@ export async function POST(request: Request) {
       .single();
 
     if (upsertErr) {
-      return fail('internal_error', upsertErr.message, 500);
+      return fail('internal', upsertErr.message, 500);
     }
 
     return ok(
